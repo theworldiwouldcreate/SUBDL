@@ -1,103 +1,264 @@
 const express = require('express');
 const AdmZip = require('adm-zip');
+const crypto = require('crypto');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const SUBDL_API_KEY = process.env.SUBDL_API_KEY;
-const LANGUAGES = (process.env.LANGUAGES || 'EN').toUpperCase(); // e.g., EN,HI,TE
 
-// CORS headers required by Stremio
+const ENV_KEYS = (process.env.SUBDL_API_KEY || '')
+  .split(',')
+  .map(k => k.trim())
+  .filter(Boolean);
+const ENV_LANGS = (process.env.LANGUAGES || 'EN').toUpperCase();
+
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Headers', '*');
   next();
 });
 
-const manifest = {
-  id: 'org.private.subdl',
-  version: '1.0.0',
-  name: 'SubDL Private',
-  description: 'Self-hosted SubDL subtitle addon',
-  resources: ['subtitles'],
-  types: ['movie', 'series'],
-  idPrefixes: ['tt'],
-  catalogs: []
-};
-
-app.get('/', (req, res) => {
-  res.send('SubDL Private Addon is running. Install /manifest.json in Stremio.');
-});
-
-app.get('/manifest.json', (req, res) => {
-  res.json(manifest);
-});
-
-// Handle both /subtitles/:type/:id.json and /subtitles/:type/:id/:extra.json
-app.get(['/subtitles/:type/:id.json', '/subtitles/:type/:id/:extra.json'], async (req, res) => {
-  if (!SUBDL_API_KEY) {
-    return res.json({ subtitles: [] });
-  }
-
+function decodeConfig(encoded) {
   try {
-    const { type, id } = req.params;
-    const parts = id.split(':');
-    const imdbId = parts[0];
-
-    const params = new URLSearchParams({
-      api_key: SUBDL_API_KEY,
-      imdb_id: imdbId,
-      type: type === 'series' ? 'tv' : 'movie',
-      languages: LANGUAGES,
-      subs_per_page: '20'
-    });
-
-    if (type === 'series' && parts.length >= 3) {
-      params.set('season_number', parts[1]);
-      params.set('episode_number', parts[2]);
-    }
-
-    const apiRes = await fetch(`https://api.subdl.com/api/v1/subtitles?${params.toString()}`);
-    const data = await apiRes.json();
-
-    if (!data.status || !Array.isArray(data.subtitles)) {
-      return res.json({ subtitles: [] });
-    }
-
-    const baseUrl = `${req.protocol}://${req.get('host')}`;
-
-    const subtitles = data.subtitles.map((sub, idx) => {
-      const encodedPath = encodeURIComponent(sub.url);
-      return {
-        id: `subdl-${idx}-${sub.sd_id || Date.now()}`,
-        url: `${baseUrl}/download?path=${encodedPath}`,
-        lang: sub.lang || 'eng'
-      };
-    });
-
-    res.json({ subtitles });
-  } catch (err) {
-    console.error('SubDL search error:', err.message);
-    res.json({ subtitles: [] });
+    const json = Buffer.from(encoded, 'base64url').toString('utf8');
+    const parsed = JSON.parse(json);
+    const keys = (parsed.k || '')
+      .split(',')
+      .map(k => k.trim())
+      .filter(Boolean);
+    const langs = (parsed.l || 'EN').toUpperCase().replace(/\s+/g, '');
+    const name = (parsed.n || '').trim();
+    return { keys, langs, name };
+  } catch {
+    return null;
   }
+}
+
+function buildManifest(customName = '', idSuffix = '') {
+  return {
+    id: idSuffix ? `org.private.subdl.${idSuffix}` : 'org.private.subdl',
+    version: '1.2.0',
+    name: customName || (idSuffix ? `SubDL (${idSuffix})` : 'SubDL Private'),
+    description: 'Self-hosted SubDL subtitle addon with multi-key fallback',
+    resources: ['subtitles'],
+    types: ['movie', 'series'],
+    idPrefixes: ['tt'],
+    catalogs: [],
+    behaviorHints: {
+      configurable: true
+    }
+  };
+}
+
+// Configuration Web Page
+app.get(['/', '/configure', '/:config/configure'], (req, res) => {
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SubDL Addon Generator</title>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body {
+      margin: 0; padding: 20px; min-height: 100vh;
+      background: #0f1117; color: #e6e8ef;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .card {
+      width: 100%; max-width: 440px; background: #181b24;
+      border: 1px solid #2a2f3d; border-radius: 14px; padding: 22px;
+    }
+    h2 { margin: 0 0 6px; font-size: 20px; color: #facc15; }
+    p.sub { margin: 0 0 18px; font-size: 13px; color: #9ca3af; }
+    label { display: block; font-size: 13px; font-weight: 600; margin: 14px 0 6px; }
+    input {
+      width: 100%; padding: 11px 12px; border-radius: 8px;
+      border: 1px solid #32384a; background: #0f1117; color: #fff;
+      font-size: 14px; outline: none;
+    }
+    input:focus { border-color: #facc15; }
+    .hint { font-size: 12px; color: #8b93a7; margin-top: 4px; }
+    .btn {
+      width: 100%; padding: 12px; margin-top: 16px; border: none;
+      border-radius: 8px; font-size: 14px; font-weight: 700; cursor: pointer;
+    }
+    .btn-primary { background: #facc15; color: #111; }
+    .btn-secondary { background: #262b38; color: #fff; margin-top: 10px; }
+    .output {
+      display: none; margin-top: 18px; padding-top: 16px;
+      border-top: 1px solid #2a2f3d;
+    }
+    .url-box {
+      width: 100%; padding: 10px; border-radius: 8px; font-size: 12px;
+      background: #0b0d12; color: #93c5fd; border: 1px solid #2a2f3d;
+      word-break: break-all; margin-bottom: 10px;
+    }
+    .copied { color: #4ade80; font-size: 12px; text-align: center; margin-top: 6px; display: none; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>SubDL Private Addon</h2>
+    <p class="sub">Generate a Stremio addon with 1 key or multiple comma-separated backup keys.</p>
+
+    <label for="keys">SubDL API Key(s)</label>
+    <input id="keys" type="text" placeholder="key1 or key1,key2" autocomplete="off" />
+    <div class="hint">Separate multiple keys with a comma for automatic fallback.</div>
+
+    <label for="langs">Languages</label>
+    <input id="langs" type="text" value="EN" placeholder="EN,HI,TE" />
+    <div class="hint">Comma-separated 2-letter codes (e.g. EN, HI, TE).</div>
+
+    <label for="name">Addon Name (Optional)</label>
+    <input id="name" type="text" placeholder="e.g. SubDL Key 1" />
+
+    <button class="btn btn-primary" onclick="generate()">Generate Addon</button>
+
+    <div id="output" class="output">
+      <div id="manifestUrl" class="url-box"></div>
+      <button class="btn btn-primary" onclick="installStremio()">Install in Stremio</button>
+      <button class="btn btn-secondary" onclick="copyUrl()">Copy Manifest URL</button>
+      <div id="copiedMsg" class="copied">Copied to clipboard!</div>
+    </div>
+  </div>
+
+  <script>
+    let currentHttpsUrl = '';
+
+    function toBase64Url(str) {
+      return btoa(unescape(encodeURIComponent(str)))
+        .replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+    }
+
+    function generate() {
+      const k = document.getElementById('keys').value.trim();
+      const l = document.getElementById('langs').value.trim() || 'EN';
+      const n = document.getElementById('name').value.trim();
+
+      if (!k) {
+        alert('Please enter at least one SubDL API key.');
+        return;
+      }
+
+      const payload = toBase64Url(JSON.stringify({ k, l, n }));
+      currentHttpsUrl = window.location.origin + '/' + payload + '/manifest.json';
+
+      document.getElementById('manifestUrl').textContent = currentHttpsUrl;
+      document.getElementById('output').style.display = 'block';
+      document.getElementById('copiedMsg').style.display = 'none';
+    }
+
+    function installStremio() {
+      if (!currentHttpsUrl) return;
+      const stremioUrl = currentHttpsUrl.replace(/^https?:\\/\\//, 'stremio://');
+      window.location.href = stremioUrl;
+    }
+
+    async function copyUrl() {
+      if (!currentHttpsUrl) return;
+      try {
+        await navigator.clipboard.writeText(currentHttpsUrl);
+        document.getElementById('copiedMsg').style.display = 'block';
+      } catch {
+        prompt('Copy this manifest URL:', currentHttpsUrl);
+      }
+    }
+  </script>
+</body>
+</html>`;
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(html);
 });
 
-// Proxy endpoint: downloads the SubDL zip and returns the extracted .srt text
+// Default manifest (Render Environment Variables)
+app.get('/manifest.json', (req, res) => {
+  res.json(buildManifest());
+});
+
+// Generated config manifest
+app.get('/:config/manifest.json', (req, res) => {
+  const cfg = decodeConfig(req.params.config);
+  if (!cfg || !cfg.keys.length) return res.status(400).json({ error: 'Invalid config' });
+
+  const hash = crypto.createHash('md5').update(req.params.config).digest('hex').slice(0, 6);
+  res.json(buildManifest(cfg.name, hash));
+});
+
+// Shared subtitle fetcher with multi-key fallback
+async function handleSubtitles(req, res, keys, languages) {
+  if (!keys.length) return res.json({ subtitles: [] });
+
+  const { type, id } = req.params;
+  const parts = id.split(':');
+  const imdbId = parts[0];
+
+  for (const apiKey of keys) {
+    try {
+      const params = new URLSearchParams({
+        api_key: apiKey,
+        imdb_id: imdbId,
+        type: type === 'series' ? 'tv' : 'movie',
+        languages: languages.toUpperCase(),
+        subs_per_page: '20'
+      });
+
+      if (type === 'series' && parts.length >= 3) {
+        params.set('season_number', parts[1]);
+        params.set('episode_number', parts[2]);
+      }
+
+      const apiRes = await fetch(`https://api.subdl.com/api/v1/subtitles?${params.toString()}`);
+      if (!apiRes.ok) continue;
+
+      const data = await apiRes.json();
+      if (!data.status || !Array.isArray(data.subtitles)) continue;
+
+      const baseUrl = `${req.protocol}://${req.get('host')}`;
+      const subtitles = data.subtitles.map((sub, idx) => ({
+        id: `subdl-${idx}-${sub.sd_id || Date.now()}`,
+        url: `${baseUrl}/download?path=${encodeURIComponent(sub.url)}`,
+        lang: sub.lang || 'eng'
+      }));
+
+      return res.json({ subtitles });
+    } catch (err) {
+      console.error('SubDL key failed, trying next:', err.message);
+    }
+  }
+
+  res.json({ subtitles: [] });
+}
+
+// Default subtitle routes
+app.get(['/subtitles/:type/:id.json', '/subtitles/:type/:id/:extra.json'], (req, res) => {
+  handleSubtitles(req, res, ENV_KEYS, ENV_LANGS);
+});
+
+// Generated config subtitle routes
+app.get(
+  ['/:config/subtitles/:type/:id.json', '/:config/subtitles/:type/:id/:extra.json'],
+  (req, res) => {
+    const cfg = decodeConfig(req.params.config);
+    if (!cfg || !cfg.keys.length) return res.json({ subtitles: [] });
+    handleSubtitles(req, res, cfg.keys, cfg.langs);
+  }
+);
+
+// Proxy endpoint to unzip .srt
 app.get('/download', async (req, res) => {
   const subPath = req.query.path;
   if (!subPath) return res.status(400).send('Missing path');
 
   try {
     const cleanPath = subPath.startsWith('/') ? subPath : `/${subPath}`;
-    const zipUrl = `https://dl.subdl.com${cleanPath}`;
-
-    const response = await fetch(zipUrl);
+    const response = await fetch(`https://dl.subdl.com${cleanPath}`);
     if (!response.ok) return res.status(502).send('Failed to fetch subtitle');
 
     const buffer = Buffer.from(await response.arrayBuffer());
     const zip = new AdmZip(buffer);
     const srtEntry = zip.getEntries().find(e => e.entryName.toLowerCase().endsWith('.srt'));
 
-    if (!srtEntry) return res.status(404).send('No .srt file found in archive');
+    if (!srtEntry) return res.status(404).send('No .srt file found');
 
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.send(srtEntry.getData());
