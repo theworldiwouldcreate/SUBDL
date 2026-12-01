@@ -3,15 +3,9 @@ const AdmZip = require('adm-zip');
 const crypto = require('crypto');
 
 const app = express();
-app.set('trust proxy', 1);
 const PORT = process.env.PORT || 3000;
 
-app.use(express.json());
-
-const ENV_KEYS = (process.env.SUBDL_API_KEY || '')
-  .split(',')
-  .map(k => k.trim())
-  .filter(Boolean);
+const ENV_KEY = (process.env.SUBDL_API_KEY || '').trim();
 const ENV_LANGS = (process.env.LANGUAGES || 'EN').toUpperCase();
 const ADDON_LOGO = 'https://raw.githubusercontent.com/theworldiwouldcreate/SUBDL/main/Gemini_Generated_Image_9ctb789ctb789ctb.png';
 
@@ -25,26 +19,20 @@ function decodeConfig(encoded) {
   try {
     const json = Buffer.from(encoded, 'base64url').toString('utf8');
     const parsed = JSON.parse(json);
-    const keys = (parsed.k || '')
-      .split(',')
-      .map(k => k.trim())
-      .filter(Boolean);
+    const key = (parsed.k || '').trim();
     const langs = (parsed.l || 'EN').toUpperCase().replace(/\s+/g, '');
-    const name = (parsed.n || '').trim();
-    const hi = ['include', 'exclude', 'only'].includes(parsed.hi) ? parsed.hi : 'include';
-    const max = Math.min(Math.max(parseInt(parsed.m, 10) || 20, 1), 30);
-    return { keys, langs, name, hi, max };
+    return { key, langs };
   } catch {
     return null;
   }
 }
 
-function buildManifest(customName = '', idSuffix = '') {
+function buildManifest(idSuffix = '') {
   return {
     id: idSuffix ? `org.private.subdl.${idSuffix}` : 'org.private.subdl',
-    version: '1.3.3',
-    name: customName || (idSuffix ? `SubDL (${idSuffix})` : 'SubDL Private'),
-    description: 'Self-hosted SubDL subtitle addon with multi-key fallback & SDH filter',
+    version: '1.0.0',
+    name: idSuffix ? `SubDL (${idSuffix})` : 'SubDL Private',
+    description: 'Self-hosted SubDL subtitle addon',
     logo: ADDON_LOGO,
     resources: ['subtitles'],
     types: ['movie', 'series'],
@@ -55,92 +43,6 @@ function buildManifest(customName = '', idSuffix = '') {
     }
   };
 }
-
-function scoreMatch(releaseName, filename) {
-  if (!filename || !releaseName) return 0;
-  const tokenize = str =>
-    str
-      .toLowerCase()
-      .replace(/\.[a-z0-9]{2,4}$/i, '')
-      .split(/[\s._\-\[\]()]+/)
-      .filter(t => t.length >= 2);
-
-  const fileTokens = new Set(tokenize(filename));
-  const subTokens = tokenize(releaseName);
-  let score = 0;
-
-  for (const token of subTokens) {
-    if (fileTokens.has(token)) {
-      if (/^(web|webrip|webdl|bluray|bdrip|remux|hdr|dv|h264|h265|x264|x265|hevc|1080p|2160p|4k|720p)$/.test(token)) {
-        score += 3;
-      } else {
-        score += 1;
-      }
-    }
-  }
-  return score;
-}
-
-// Pick the right .srt inside a zip (handles TV season packs)
-function findBestSrtEntry(entries, season, episode) {
-  const srtEntries = entries.filter(
-    e => !e.isDirectory && e.entryName.toLowerCase().endsWith('.srt')
-  );
-  if (!srtEntries.length) return null;
-  if (srtEntries.length === 1 || !episode) return srtEntries[0];
-
-  const s = parseInt(season, 10);
-  const e = parseInt(episode, 10);
-  const sPad = String(s).padStart(2, '0');
-  const ePad = String(e).padStart(2, '0');
-
-  const patterns = [
-    new RegExp(`s0?${s}[\\s._-]*e0?${e}(?!\\d)`, 'i'),       // S01E03, S1E3
-    new RegExp(`(?<!\\d)0?${s}x0?${e}(?!\\d)`, 'i'),         // 1x03, 01x03
-    new RegExp(`season\\s*0?${s}.*episode\\s*0?${e}(?!\\d)`, 'i'),
-    new RegExp(`(?:^|[\\s._-])e0?${e}(?!\\d)`, 'i'),         // E03
-    new RegExp(`(?:^|[\\s._-])${s}${ePad}(?!\\d)`, 'i'),     // 103
-    new RegExp(`(?:^|[\\s._-])${ePad}(?!\\d)`, 'i')          // 03
-  ];
-
-  for (const regex of patterns) {
-    const match = srtEntries.find(entry => regex.test(entry.entryName));
-    if (match) return match;
-  }
-
-  return srtEntries[0];
-}
-
-// Live key validation endpoint
-app.post('/validate-keys', async (req, res) => {
-  const keys = Array.isArray(req.body.keys) ? req.body.keys : [];
-  if (!keys.length) return res.status(400).json({ results: [] });
-
-  const results = await Promise.all(
-    keys.map(async (key, idx) => {
-      const masked = key.length > 8 ? `${key.slice(0, 4)}...${key.slice(-4)}` : key;
-      try {
-        const testUrl = `https://api.subdl.com/api/v1/subtitles?api_key=${encodeURIComponent(key)}&imdb_id=tt0133093&type=movie&languages=EN&subs_per_page=1`;
-        const apiRes = await fetch(testUrl);
-        const data = await apiRes.json().catch(() => ({}));
-
-        if (apiRes.ok && data.status) {
-          return { index: idx + 1, masked, valid: true, reason: 'Valid' };
-        }
-        return {
-          index: idx + 1,
-          masked,
-          valid: false,
-          reason: data.error || `Error (${apiRes.status})`
-        };
-      } catch {
-        return { index: idx + 1, masked, valid: false, reason: 'Network error' };
-      }
-    })
-  );
-
-  res.json({ results });
-});
 
 // Configuration Web Page
 app.get(['/', '/configure', '/:config/configure'], (req, res) => {
@@ -164,35 +66,21 @@ app.get(['/', '/configure', '/:config/configure'], (req, res) => {
     h2 { margin: 0 0 6px; font-size: 20px; color: #facc15; }
     p.sub { margin: 0 0 18px; font-size: 13px; color: #9ca3af; }
     label { display: block; font-size: 13px; font-weight: 600; margin: 14px 0 6px; }
-    input, select {
+    input {
       width: 100%; padding: 11px 12px; border-radius: 8px;
       border: 1px solid #32384a; background: #0f1117; color: #fff;
       font-size: 14px; outline: none;
     }
-    input:focus, select:focus { border-color: #facc15; }
-    .row { display: flex; gap: 10px; }
-    .row > div { flex: 1; }
+    input:focus { border-color: #facc15; }
     .hint { font-size: 12px; color: #8b93a7; margin-top: 4px; }
     .btn {
       width: 100%; padding: 12px; margin-top: 16px; border: none;
       border-radius: 8px; font-size: 14px; font-weight: 700; cursor: pointer;
     }
-    .btn:disabled { opacity: 0.6; cursor: not-allowed; }
     .btn-primary { background: #facc15; color: #111; }
     .btn-secondary { background: #262b38; color: #fff; margin-top: 10px; }
-    .status-list { margin-top: 14px; display: none; }
-    .status-row {
-      display: flex; justify-content: space-between; align-items: center;
-      padding: 8px 10px; margin-bottom: 6px; border-radius: 8px;
-      background: #0f1117; border: 1px solid #2a2f3d; font-size: 13px;
-    }
-    .badge {
-      padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 700;
-    }
-    .badge-ok { background: #14532d; color: #4ade80; }
-    .badge-err { background: #7f1d1d; color: #fca5a5; }
     .output {
-      display: none; margin-top: 16px; padding-top: 16px;
+      display: none; margin-top: 18px; padding-top: 16px;
       border-top: 1px solid #2a2f3d;
     }
     .url-box {
@@ -206,42 +94,16 @@ app.get(['/', '/configure', '/:config/configure'], (req, res) => {
 <body>
   <div class="card">
     <h2>SubDL Private Addon</h2>
-    <p class="sub">Generate a Stremio addon with 1 key or multiple comma-separated backup keys.</p>
+    <p class="sub">Enter your SubDL API key and languages to generate your addon.</p>
 
-    <label for="keys">SubDL API Key(s)</label>
-    <input id="keys" type="text" placeholder="key1 or key1,key2" autocomplete="off" />
-    <div class="hint">Separate multiple keys with a comma for automatic fallback.</div>
+    <label for="key">SubDL API Key</label>
+    <input id="key" type="text" placeholder="Enter your API key" autocomplete="off" />
 
     <label for="langs">Languages</label>
     <input id="langs" type="text" value="EN" placeholder="EN,HI,TE" />
     <div class="hint">Comma-separated 2-letter codes (e.g. EN, HI, TE).</div>
 
-    <div class="row">
-      <div>
-        <label for="hi">SDH / Hearing Impaired</label>
-        <select id="hi">
-          <option value="include" selected>Include SDH</option>
-          <option value="exclude">Exclude SDH</option>
-          <option value="only">Only SDH</option>
-        </select>
-      </div>
-      <div>
-        <label for="max">Max Results</label>
-        <select id="max">
-          <option value="5">Top 5</option>
-          <option value="10" selected>Top 10</option>
-          <option value="15">Top 15</option>
-          <option value="20">Top 20</option>
-        </select>
-      </div>
-    </div>
-
-    <label for="name">Addon Name (Optional)</label>
-    <input id="name" type="text" placeholder="e.g. SubDL English" />
-
-    <button id="genBtn" class="btn btn-primary" onclick="generate()">Check Keys & Generate</button>
-
-    <div id="statusList" class="status-list"></div>
+    <button class="btn btn-primary" onclick="generate()">Generate Addon</button>
 
     <div id="output" class="output">
       <div id="manifestUrl" class="url-box"></div>
@@ -259,64 +121,21 @@ app.get(['/', '/configure', '/:config/configure'], (req, res) => {
         .replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
     }
 
-    async function generate() {
-      const rawKeys = document.getElementById('keys').value.trim();
+    function generate() {
+      const k = document.getElementById('key').value.trim();
       const l = document.getElementById('langs').value.trim() || 'EN';
-      const n = document.getElementById('name').value.trim();
-      const hi = document.getElementById('hi').value;
-      const m = parseInt(document.getElementById('max').value, 10) || 10;
-      const keyArr = rawKeys.split(',').map(k => k.trim()).filter(Boolean);
 
-      if (!keyArr.length) {
-        alert('Please enter at least one SubDL API key.');
+      if (!k) {
+        alert('Please enter your SubDL API key.');
         return;
       }
 
-      const btn = document.getElementById('genBtn');
-      const statusList = document.getElementById('statusList');
-      const output = document.getElementById('output');
+      const payload = toBase64Url(JSON.stringify({ k, l }));
+      currentHttpsUrl = window.location.origin + '/' + payload + '/manifest.json';
 
-      btn.disabled = true;
-      btn.textContent = 'Checking keys...';
-      statusList.style.display = 'none';
-      statusList.innerHTML = '';
-      output.style.display = 'none';
+      document.getElementById('manifestUrl').textContent = currentHttpsUrl;
+      document.getElementById('output').style.display = 'block';
       document.getElementById('copiedMsg').style.display = 'none';
-
-      try {
-        const res = await fetch('/validate-keys', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ keys: keyArr })
-        });
-        const data = await res.json();
-
-        let allValid = true;
-        data.results.forEach(item => {
-          if (!item.valid) allValid = false;
-          const row = document.createElement('div');
-          row.className = 'status-row';
-          row.innerHTML =
-            '<span>Key ' + item.index + ' (' + item.masked + ')</span>' +
-            '<span class="badge ' + (item.valid ? 'badge-ok' : 'badge-err') + '">' +
-            (item.valid ? 'Valid' : item.reason) + '</span>';
-          statusList.appendChild(row);
-        });
-
-        statusList.style.display = 'block';
-
-        if (allValid) {
-          const payload = toBase64Url(JSON.stringify({ k: keyArr.join(','), l, n, hi, m }));
-          currentHttpsUrl = window.location.origin + '/' + payload + '/manifest.json';
-          document.getElementById('manifestUrl').textContent = currentHttpsUrl;
-          output.style.display = 'block';
-        }
-      } catch {
-        alert('Could not reach server to validate keys. Try again.');
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Check Keys & Generate';
-      }
     }
 
     function installStremio() {
@@ -349,111 +168,58 @@ app.get('/manifest.json', (req, res) => {
 // Generated config manifest
 app.get('/:config/manifest.json', (req, res) => {
   const cfg = decodeConfig(req.params.config);
-  if (!cfg || !cfg.keys.length) return res.status(400).json({ error: 'Invalid config' });
+  if (!cfg || !cfg.key) return res.status(400).json({ error: 'Invalid config' });
 
   const hash = crypto.createHash('md5').update(req.params.config).digest('hex').slice(0, 6);
-  res.json(buildManifest(cfg.name, hash));
+  res.json(buildManifest(hash));
 });
 
-// Shared subtitle fetcher with multi-key fallback, SDH filter & filename sorting
-async function handleSubtitles(req, res, keys, languages, hiMode = 'include', maxResults = 20) {
-  if (!keys.length) return res.json({ subtitles: [] });
+// Shared subtitle handler
+async function handleSubtitles(req, res, apiKey, languages) {
+  if (!apiKey) return res.json({ subtitles: [] });
 
-  const { type, id, extra } = req.params;
-  const parts = id.split(':');
-  const imdbId = parts[0];
-  const season = type === 'series' && parts.length >= 3 ? parts[1] : '';
-  const episode = type === 'series' && parts.length >= 3 ? parts[2] : '';
+  try {
+    const { type, id } = req.params;
+    const parts = id.split(':');
+    const imdbId = parts[0];
 
-  let filename = '';
-  if (extra) {
-    try {
-      const extraParams = new URLSearchParams(decodeURIComponent(extra));
-      filename = extraParams.get('filename') || '';
-    } catch {
-      filename = '';
+    const params = new URLSearchParams({
+      api_key: apiKey,
+      imdb_id: imdbId,
+      type: type === 'series' ? 'tv' : 'movie',
+      languages: languages.toUpperCase(),
+      subs_per_page: '20'
+    });
+
+    if (type === 'series' && parts.length >= 3) {
+      params.set('season_number', parts[1]);
+      params.set('episode_number', parts[2]);
     }
-  }
 
-  for (const apiKey of keys) {
-    try {
-      const params = new URLSearchParams({
-        api_key: apiKey,
-        imdb_id: imdbId,
-        type: type === 'series' ? 'tv' : 'movie',
-        languages: languages.toUpperCase(),
-        subs_per_page: '30'
-      });
+    const apiRes = await fetch(`https://api.subdl.com/api/v1/subtitles?${params.toString()}`);
+    const data = await apiRes.json();
 
-      if (season && episode) {
-        params.set('season_number', season);
-        params.set('episode_number', episode);
-      }
-
-      const apiRes = await fetch(`https://api.subdl.com/api/v1/subtitles?${params.toString()}`);
-      if (!apiRes.ok) continue;
-
-      const data = await apiRes.json();
-      if (!data.status || !Array.isArray(data.subtitles)) continue;
-
-      // Filter out .rar archives (adm-zip only supports .zip)
-      let subs = data.subtitles.filter(
-        s => s.url && !s.url.toLowerCase().includes('.rar')
-      );
-
-      if (hiMode === 'exclude') {
-        subs = subs.filter(s => !s.hi);
-      } else if (hiMode === 'only') {
-        subs = subs.filter(s => Boolean(s.hi));
-      }
-
-      if (filename) {
-        subs = subs
-          .map(s => ({ s, score: scoreMatch(s.release_name || s.name || '', filename) }))
-          .sort((a, b) => b.score - a.score)
-          .map(item => item.s);
-      }
-
-      subs = subs.slice(0, maxResults);
-
-      const baseUrl = `${req.protocol}://${req.get('host')}`;
-      const seenIds = new Map();
-
-      const subtitles = subs.map(sub => {
-        const rawName = (sub.release_name || sub.name || 'SubDL_Subtitle').trim();
-        const shortName = rawName.length > 50 ? rawName.slice(0, 50) : rawName;
-        const prefix = sub.hi ? 'SDH_' : '';
-        let safeId = `${prefix}${shortName}`.replace(/[^a-zA-Z0-9._-]/g, '_');
-
-        const count = seenIds.get(safeId) || 0;
-        seenIds.set(safeId, count + 1);
-        if (count > 0) safeId = `${safeId}_${count + 1}`;
-
-        const dlParams = new URLSearchParams({ path: sub.url });
-        if (season && episode) {
-          dlParams.set('s', season);
-          dlParams.set('e', episode);
-        }
-
-        return {
-          id: safeId,
-          url: `${baseUrl}/download.srt?${dlParams.toString()}`,
-          lang: sub.lang || 'eng'
-        };
-      });
-
-      return res.json({ subtitles });
-    } catch (err) {
-      console.error('SubDL key failed, trying next:', err.message);
+    if (!data.status || !Array.isArray(data.subtitles)) {
+      return res.json({ subtitles: [] });
     }
-  }
 
-  res.json({ subtitles: [] });
+    const baseUrl = `${req.protocol}://${req.get('host')}`;
+    const subtitles = data.subtitles.map((sub, idx) => ({
+      id: `subdl-${idx}-${sub.sd_id || Date.now()}`,
+      url: `${baseUrl}/download?path=${encodeURIComponent(sub.url)}`,
+      lang: sub.lang || 'eng'
+    }));
+
+    res.json({ subtitles });
+  } catch (err) {
+    console.error('SubDL search error:', err.message);
+    res.json({ subtitles: [] });
+  }
 }
 
 // Default subtitle routes
 app.get(['/subtitles/:type/:id.json', '/subtitles/:type/:id/:extra.json'], (req, res) => {
-  handleSubtitles(req, res, ENV_KEYS, ENV_LANGS, 'include', 20);
+  handleSubtitles(req, res, ENV_KEY, ENV_LANGS);
 });
 
 // Generated config subtitle routes
@@ -461,30 +227,24 @@ app.get(
   ['/:config/subtitles/:type/:id.json', '/:config/subtitles/:type/:id/:extra.json'],
   (req, res) => {
     const cfg = decodeConfig(req.params.config);
-    if (!cfg || !cfg.keys.length) return res.json({ subtitles: [] });
-    handleSubtitles(req, res, cfg.keys, cfg.langs, cfg.hi, cfg.max);
+    if (!cfg || !cfg.key) return res.json({ subtitles: [] });
+    handleSubtitles(req, res, cfg.key, cfg.langs);
   }
 );
 
-// Proxy endpoint to unzip .srt (supports season packs)
-app.get(['/download', '/download.srt'], async (req, res) => {
+// Proxy endpoint to unzip .srt
+app.get('/download', async (req, res) => {
   const subPath = req.query.path;
-  const { s, e } = req.query;
   if (!subPath) return res.status(400).send('Missing path');
 
   try {
     const cleanPath = subPath.startsWith('/') ? subPath : `/${subPath}`;
-    const response = await fetch(`https://dl.subdl.com${cleanPath}`, {
-      headers: { 'User-Agent': 'Mozilla/5.0' }
-    });
-    if (!response.ok) {
-      console.error(`SubDL download failed (${response.status}) for ${cleanPath}`);
-      return res.status(502).send(`Failed to fetch subtitle (${response.status})`);
-    }
+    const response = await fetch(`https://dl.subdl.com${cleanPath}`);
+    if (!response.ok) return res.status(502).send('Failed to fetch subtitle');
 
     const buffer = Buffer.from(await response.arrayBuffer());
     const zip = new AdmZip(buffer);
-    const srtEntry = findBestSrtEntry(zip.getEntries(), s, e);
+    const srtEntry = zip.getEntries().find(e => e.entryName.toLowerCase().endsWith('.srt'));
 
     if (!srtEntry) return res.status(404).send('No .srt file found');
 
