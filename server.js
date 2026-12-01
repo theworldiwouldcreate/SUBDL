@@ -111,6 +111,59 @@ function findBestSrtEntry(entries, season, episode) {
   return srtEntries[0];
 }
 
+// Download & search limits checker endpoint (does not use search quota)
+app.post('/check-limits', async (req, res) => {
+  const keys = Array.isArray(req.body.keys) ? req.body.keys : [];
+  if (!keys.length) return res.status(400).json({ results: [] });
+
+  const results = await Promise.all(
+    keys.map(async (key, idx) => {
+      const masked = key.length > 8 ? `${key.slice(0, 4)}...${key.slice(-4)}` : key;
+      try {
+        const apiRes = await fetch('https://api.subdl.com/api/v2/me', {
+          headers: {
+            Authorization: `Bearer ${key}`,
+            Accept: 'application/json'
+          }
+        });
+        const data = await apiRes.json().catch(() => ({}));
+
+        if (!apiRes.ok) {
+          return {
+            index: idx + 1,
+            masked,
+            ok: false,
+            error: data.message || data.error || `Invalid key (${apiRes.status})`
+          };
+        }
+
+        const plan = data.plan?.name || data.plan || data.user?.plan || 'Free';
+        const dl = data.downloads || data.limits?.downloads || data.usage?.downloads || {};
+        const sr = data.searches || data.limits?.searches || data.usage?.searches || {};
+
+        const dlLimit = dl.limit ?? data.download_limit ?? '?';
+        const dlRemaining = dl.remaining ?? (typeof dlLimit === 'number' && typeof dl.used === 'number' ? dlLimit - dl.used : '?');
+
+        const srLimit = sr.limit ?? data.search_limit ?? '?';
+        const srRemaining = sr.remaining ?? (typeof srLimit === 'number' && typeof sr.used === 'number' ? srLimit - sr.used : '?');
+
+        return {
+          index: idx + 1,
+          masked,
+          ok: true,
+          plan,
+          downloads: `${dlRemaining}/${dlLimit} left`,
+          searches: `${srRemaining}/${srLimit} left`
+        };
+      } catch {
+        return { index: idx + 1, masked, ok: false, error: 'Network error' };
+      }
+    })
+  );
+
+  res.json({ results });
+});
+
 // Live key validation endpoint
 app.post('/validate-keys', async (req, res) => {
   const keys = Array.isArray(req.body.keys) ? req.body.keys : [];
@@ -180,12 +233,23 @@ app.get(['/', '/configure', '/:config/configure'], (req, res) => {
     .btn:disabled { opacity: 0.6; cursor: not-allowed; }
     .btn-primary { background: #facc15; color: #111; }
     .btn-secondary { background: #262b38; color: #fff; margin-top: 10px; }
-    .status-list { margin-top: 14px; display: none; }
+    .btn-small { padding: 9px; margin-top: 8px; font-size: 13px; }
+    .status-list { margin-top: 12px; display: none; }
     .status-row {
       display: flex; justify-content: space-between; align-items: center;
       padding: 8px 10px; margin-bottom: 6px; border-radius: 8px;
       background: #0f1117; border: 1px solid #2a2f3d; font-size: 13px;
     }
+    .limit-row {
+      padding: 9px 10px; margin-bottom: 6px; border-radius: 8px;
+      background: #0f1117; border: 1px solid #2a2f3d; font-size: 12px;
+      line-height: 1.5;
+    }
+    .limit-top {
+      display: flex; justify-content: space-between; align-items: center;
+      margin-bottom: 4px; font-size: 13px;
+    }
+    .limit-meta { color: #9ca3af; }
     .badge {
       padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 700;
     }
@@ -211,6 +275,9 @@ app.get(['/', '/configure', '/:config/configure'], (req, res) => {
     <label for="keys">SubDL API Key(s)</label>
     <input id="keys" type="text" placeholder="key1 or key1,key2" autocomplete="off" />
     <div class="hint">Separate multiple keys with a comma for automatic fallback.</div>
+
+    <button id="limitBtn" class="btn btn-secondary btn-small" onclick="checkLimits()">Check Download Limits</button>
+    <div id="limitsList" class="status-list"></div>
 
     <label for="langs">Languages</label>
     <input id="langs" type="text" value="EN" placeholder="EN,HI,TE" />
@@ -257,6 +324,60 @@ app.get(['/', '/configure', '/:config/configure'], (req, res) => {
     function toBase64Url(str) {
       return btoa(unescape(encodeURIComponent(str)))
         .replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+    }
+
+    async function checkLimits() {
+      const rawKeys = document.getElementById('keys').value.trim();
+      const keyArr = rawKeys.split(',').map(k => k.trim()).filter(Boolean);
+
+      if (!keyArr.length) {
+        alert('Please enter at least one SubDL API key first.');
+        return;
+      }
+
+      const btn = document.getElementById('limitBtn');
+      const limitsList = document.getElementById('limitsList');
+
+      btn.disabled = true;
+      btn.textContent = 'Checking limits...';
+      limitsList.style.display = 'none';
+      limitsList.innerHTML = '';
+
+      try {
+        const res = await fetch('/check-limits', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ keys: keyArr })
+        });
+        const data = await res.json();
+
+        data.results.forEach(item => {
+          const row = document.createElement('div');
+          row.className = 'limit-row';
+          if (item.ok) {
+            row.innerHTML =
+              '<div class="limit-top">' +
+                '<span>Key ' + item.index + ' (' + item.masked + ')</span>' +
+                '<span class="badge badge-ok">' + item.plan + '</span>' +
+              '</div>' +
+              '<div class="limit-meta">Downloads: ' + item.downloads + ' &bull; Searches: ' + item.searches + '</div>';
+          } else {
+            row.innerHTML =
+              '<div class="limit-top">' +
+                '<span>Key ' + item.index + ' (' + item.masked + ')</span>' +
+                '<span class="badge badge-err">' + item.error + '</span>' +
+              '</div>';
+          }
+          limitsList.appendChild(row);
+        });
+
+        limitsList.style.display = 'block';
+      } catch {
+        alert('Could not reach server to check limits. Try again.');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Check Download Limits';
+      }
     }
 
     async function generate() {
