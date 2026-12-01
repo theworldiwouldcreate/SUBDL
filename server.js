@@ -3,6 +3,7 @@ const AdmZip = require('adm-zip');
 const crypto = require('crypto');
 
 const app = express();
+app.set('trust proxy', 1); // Ensures req.protocol is https on Render
 const PORT = process.env.PORT || 3000;
 
 app.use(express.json());
@@ -41,7 +42,7 @@ function decodeConfig(encoded) {
 function buildManifest(customName = '', idSuffix = '') {
   return {
     id: idSuffix ? `org.private.subdl.${idSuffix}` : 'org.private.subdl',
-    version: '1.3.1',
+    version: '1.3.2',
     name: customName || (idSuffix ? `SubDL (${idSuffix})` : 'SubDL Private'),
     description: 'Self-hosted SubDL subtitle addon with multi-key fallback & SDH filter',
     logo: ADDON_LOGO,
@@ -61,7 +62,7 @@ function scoreMatch(releaseName, filename) {
   const tokenize = str =>
     str
       .toLowerCase()
-      .replace(/\.[a-z0-9]{2,4}$/i, '') // strip file extension
+      .replace(/\.[a-z0-9]{2,4}$/i, '')
       .split(/[\s._\-\[\]()]+/)
       .filter(t => t.length >= 2);
 
@@ -71,7 +72,6 @@ function scoreMatch(releaseName, filename) {
 
   for (const token of subTokens) {
     if (fileTokens.has(token)) {
-      // Give extra weight to source/group keywords
       if (/^(web|webrip|webdl|bluray|bdrip|remux|hdr|dv|h264|h265|x264|x265|hevc|1080p|2160p|4k|720p)$/.test(token)) {
         score += 3;
       } else {
@@ -367,14 +367,12 @@ async function handleSubtitles(req, res, keys, languages, hiMode = 'include', ma
 
       let subs = data.subtitles;
 
-      // Apply SDH / Hearing Impaired filter
       if (hiMode === 'exclude') {
         subs = subs.filter(s => !s.hi);
       } else if (hiMode === 'only') {
         subs = subs.filter(s => Boolean(s.hi));
       }
 
-      // Sort by closest filename match if the player sent one
       if (filename) {
         subs = subs
           .map(s => ({ s, score: scoreMatch(s.release_name || s.name || '', filename) }))
@@ -382,25 +380,24 @@ async function handleSubtitles(req, res, keys, languages, hiMode = 'include', ma
           .map(item => item.s);
       }
 
-      // Cap total results
       subs = subs.slice(0, maxResults);
 
       const baseUrl = `${req.protocol}://${req.get('host')}`;
-      const seenLabels = new Map();
+      const seenIds = new Map();
 
       const subtitles = subs.map(sub => {
-        const rawName = (sub.release_name || sub.name || 'SubDL Subtitle').trim();
-        const shortName = rawName.length > 55 ? `${rawName.slice(0, 52)}...` : rawName;
-        const prefix = sub.hi ? '[SDH] ' : '';
-        let label = `${prefix}${shortName}`;
+        const rawName = (sub.release_name || sub.name || 'SubDL_Subtitle').trim();
+        const shortName = rawName.length > 50 ? rawName.slice(0, 50) : rawName;
+        const prefix = sub.hi ? 'SDH_' : '';
+        let safeId = `${prefix}${shortName}`.replace(/[^a-zA-Z0-9._-]/g, '_');
 
-        const count = seenLabels.get(label) || 0;
-        seenLabels.set(label, count + 1);
-        if (count > 0) label = `${label} (${count + 1})`;
+        const count = seenIds.get(safeId) || 0;
+        seenIds.set(safeId, count + 1);
+        if (count > 0) safeId = `${safeId}_${count + 1}`;
 
         return {
-          id: label,
-          url: `${baseUrl}/download?path=${encodeURIComponent(sub.url)}`,
+          id: safeId,
+          url: `${baseUrl}/download.srt?path=${encodeURIComponent(sub.url)}`,
           lang: sub.lang || 'eng'
         };
       });
@@ -429,14 +426,16 @@ app.get(
   }
 );
 
-// Proxy endpoint to unzip .srt
-app.get('/download', async (req, res) => {
+// Proxy endpoint to unzip .srt (supports both /download and /download.srt)
+app.get(['/download', '/download.srt'], async (req, res) => {
   const subPath = req.query.path;
   if (!subPath) return res.status(400).send('Missing path');
 
   try {
     const cleanPath = subPath.startsWith('/') ? subPath : `/${subPath}`;
-    const response = await fetch(`https://dl.subdl.com${cleanPath}`);
+    const response = await fetch(`https://dl.subdl.com${cleanPath}`, {
+      headers: { 'User-Agent': 'Mozilla/5.0' }
+    });
     if (!response.ok) return res.status(502).send('Failed to fetch subtitle');
 
     const buffer = Buffer.from(await response.arrayBuffer());
@@ -445,7 +444,7 @@ app.get('/download', async (req, res) => {
 
     if (!srtEntry) return res.status(404).send('No .srt file found');
 
-    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Type', 'application/x-subrip; charset=utf-8');
     res.send(srtEntry.getData());
   } catch (err) {
     console.error('Download/unzip error:', err.message);
