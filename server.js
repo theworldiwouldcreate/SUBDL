@@ -12,6 +12,7 @@ const ENV_KEYS = (process.env.SUBDL_API_KEY || '')
   .map(k => k.trim())
   .filter(Boolean);
 const ENV_LANGS = (process.env.LANGUAGES || 'EN').toUpperCase();
+const ADDON_LOGO = 'https://raw.githubusercontent.com/theworldiwouldcreate/SUBDL/main/Gemini_Generated_Image_9ctb789ctb789ctb.png';
 
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -29,7 +30,9 @@ function decodeConfig(encoded) {
       .filter(Boolean);
     const langs = (parsed.l || 'EN').toUpperCase().replace(/\s+/g, '');
     const name = (parsed.n || '').trim();
-    return { keys, langs, name };
+    const hi = ['include', 'exclude', 'only'].includes(parsed.hi) ? parsed.hi : 'include';
+    const max = Math.min(Math.max(parseInt(parsed.m, 10) || 20, 1), 30);
+    return { keys, langs, name, hi, max };
   } catch {
     return null;
   }
@@ -38,9 +41,10 @@ function decodeConfig(encoded) {
 function buildManifest(customName = '', idSuffix = '') {
   return {
     id: idSuffix ? `org.private.subdl.${idSuffix}` : 'org.private.subdl',
-    version: '1.2.1',
+    version: '1.3.1',
     name: customName || (idSuffix ? `SubDL (${idSuffix})` : 'SubDL Private'),
-    description: 'Self-hosted SubDL subtitle addon with multi-key fallback',
+    description: 'Self-hosted SubDL subtitle addon with multi-key fallback & SDH filter',
+    logo: ADDON_LOGO,
     resources: ['subtitles'],
     types: ['movie', 'series'],
     idPrefixes: ['tt'],
@@ -49,6 +53,33 @@ function buildManifest(customName = '', idSuffix = '') {
       configurable: true
     }
   };
+}
+
+// Score how closely a subtitle's release_name matches the playing video's filename
+function scoreMatch(releaseName, filename) {
+  if (!filename || !releaseName) return 0;
+  const tokenize = str =>
+    str
+      .toLowerCase()
+      .replace(/\.[a-z0-9]{2,4}$/i, '') // strip file extension
+      .split(/[\s._\-\[\]()]+/)
+      .filter(t => t.length >= 2);
+
+  const fileTokens = new Set(tokenize(filename));
+  const subTokens = tokenize(releaseName);
+  let score = 0;
+
+  for (const token of subTokens) {
+    if (fileTokens.has(token)) {
+      // Give extra weight to source/group keywords
+      if (/^(web|webrip|webdl|bluray|bdrip|remux|hdr|dv|h264|h265|x264|x265|hevc|1080p|2160p|4k|720p)$/.test(token)) {
+        score += 3;
+      } else {
+        score += 1;
+      }
+    }
+  }
+  return score;
 }
 
 // Live key validation endpoint
@@ -104,12 +135,14 @@ app.get(['/', '/configure', '/:config/configure'], (req, res) => {
     h2 { margin: 0 0 6px; font-size: 20px; color: #facc15; }
     p.sub { margin: 0 0 18px; font-size: 13px; color: #9ca3af; }
     label { display: block; font-size: 13px; font-weight: 600; margin: 14px 0 6px; }
-    input {
+    input, select {
       width: 100%; padding: 11px 12px; border-radius: 8px;
       border: 1px solid #32384a; background: #0f1117; color: #fff;
       font-size: 14px; outline: none;
     }
-    input:focus { border-color: #facc15; }
+    input:focus, select:focus { border-color: #facc15; }
+    .row { display: flex; gap: 10px; }
+    .row > div { flex: 1; }
     .hint { font-size: 12px; color: #8b93a7; margin-top: 4px; }
     .btn {
       width: 100%; padding: 12px; margin-top: 16px; border: none;
@@ -154,8 +187,28 @@ app.get(['/', '/configure', '/:config/configure'], (req, res) => {
     <input id="langs" type="text" value="EN" placeholder="EN,HI,TE" />
     <div class="hint">Comma-separated 2-letter codes (e.g. EN, HI, TE).</div>
 
+    <div class="row">
+      <div>
+        <label for="hi">SDH / Hearing Impaired</label>
+        <select id="hi">
+          <option value="include" selected>Include SDH</option>
+          <option value="exclude">Exclude SDH</option>
+          <option value="only">Only SDH</option>
+        </select>
+      </div>
+      <div>
+        <label for="max">Max Results</label>
+        <select id="max">
+          <option value="5">Top 5</option>
+          <option value="10" selected>Top 10</option>
+          <option value="15">Top 15</option>
+          <option value="20">Top 20</option>
+        </select>
+      </div>
+    </div>
+
     <label for="name">Addon Name (Optional)</label>
-    <input id="name" type="text" placeholder="e.g. SubDL Key 1" />
+    <input id="name" type="text" placeholder="e.g. SubDL English" />
 
     <button id="genBtn" class="btn btn-primary" onclick="generate()">Check Keys & Generate</button>
 
@@ -181,6 +234,8 @@ app.get(['/', '/configure', '/:config/configure'], (req, res) => {
       const rawKeys = document.getElementById('keys').value.trim();
       const l = document.getElementById('langs').value.trim() || 'EN';
       const n = document.getElementById('name').value.trim();
+      const hi = document.getElementById('hi').value;
+      const m = parseInt(document.getElementById('max').value, 10) || 10;
       const keyArr = rawKeys.split(',').map(k => k.trim()).filter(Boolean);
 
       if (!keyArr.length) {
@@ -222,7 +277,7 @@ app.get(['/', '/configure', '/:config/configure'], (req, res) => {
         statusList.style.display = 'block';
 
         if (allValid) {
-          const payload = toBase64Url(JSON.stringify({ k: keyArr.join(','), l, n }));
+          const payload = toBase64Url(JSON.stringify({ k: keyArr.join(','), l, n, hi, m }));
           currentHttpsUrl = window.location.origin + '/' + payload + '/manifest.json';
           document.getElementById('manifestUrl').textContent = currentHttpsUrl;
           output.style.display = 'block';
@@ -271,13 +326,23 @@ app.get('/:config/manifest.json', (req, res) => {
   res.json(buildManifest(cfg.name, hash));
 });
 
-// Shared subtitle fetcher with multi-key fallback
-async function handleSubtitles(req, res, keys, languages) {
+// Shared subtitle fetcher with multi-key fallback, SDH filter & filename sorting
+async function handleSubtitles(req, res, keys, languages, hiMode = 'include', maxResults = 20) {
   if (!keys.length) return res.json({ subtitles: [] });
 
-  const { type, id } = req.params;
+  const { type, id, extra } = req.params;
   const parts = id.split(':');
   const imdbId = parts[0];
+
+  let filename = '';
+  if (extra) {
+    try {
+      const extraParams = new URLSearchParams(decodeURIComponent(extra));
+      filename = extraParams.get('filename') || '';
+    } catch {
+      filename = '';
+    }
+  }
 
   for (const apiKey of keys) {
     try {
@@ -286,7 +351,7 @@ async function handleSubtitles(req, res, keys, languages) {
         imdb_id: imdbId,
         type: type === 'series' ? 'tv' : 'movie',
         languages: languages.toUpperCase(),
-        subs_per_page: '20'
+        subs_per_page: '30'
       });
 
       if (type === 'series' && parts.length >= 3) {
@@ -300,12 +365,45 @@ async function handleSubtitles(req, res, keys, languages) {
       const data = await apiRes.json();
       if (!data.status || !Array.isArray(data.subtitles)) continue;
 
+      let subs = data.subtitles;
+
+      // Apply SDH / Hearing Impaired filter
+      if (hiMode === 'exclude') {
+        subs = subs.filter(s => !s.hi);
+      } else if (hiMode === 'only') {
+        subs = subs.filter(s => Boolean(s.hi));
+      }
+
+      // Sort by closest filename match if the player sent one
+      if (filename) {
+        subs = subs
+          .map(s => ({ s, score: scoreMatch(s.release_name || s.name || '', filename) }))
+          .sort((a, b) => b.score - a.score)
+          .map(item => item.s);
+      }
+
+      // Cap total results
+      subs = subs.slice(0, maxResults);
+
       const baseUrl = `${req.protocol}://${req.get('host')}`;
-      const subtitles = data.subtitles.map((sub, idx) => ({
-        id: `subdl-${idx}-${sub.sd_id || Date.now()}`,
-        url: `${baseUrl}/download?path=${encodeURIComponent(sub.url)}`,
-        lang: sub.lang || 'eng'
-      }));
+      const seenLabels = new Map();
+
+      const subtitles = subs.map(sub => {
+        const rawName = (sub.release_name || sub.name || 'SubDL Subtitle').trim();
+        const shortName = rawName.length > 55 ? `${rawName.slice(0, 52)}...` : rawName;
+        const prefix = sub.hi ? '[SDH] ' : '';
+        let label = `${prefix}${shortName}`;
+
+        const count = seenLabels.get(label) || 0;
+        seenLabels.set(label, count + 1);
+        if (count > 0) label = `${label} (${count + 1})`;
+
+        return {
+          id: label,
+          url: `${baseUrl}/download?path=${encodeURIComponent(sub.url)}`,
+          lang: sub.lang || 'eng'
+        };
+      });
 
       return res.json({ subtitles });
     } catch (err) {
@@ -318,7 +416,7 @@ async function handleSubtitles(req, res, keys, languages) {
 
 // Default subtitle routes
 app.get(['/subtitles/:type/:id.json', '/subtitles/:type/:id/:extra.json'], (req, res) => {
-  handleSubtitles(req, res, ENV_KEYS, ENV_LANGS);
+  handleSubtitles(req, res, ENV_KEYS, ENV_LANGS, 'include', 20);
 });
 
 // Generated config subtitle routes
@@ -327,7 +425,7 @@ app.get(
   (req, res) => {
     const cfg = decodeConfig(req.params.config);
     if (!cfg || !cfg.keys.length) return res.json({ subtitles: [] });
-    handleSubtitles(req, res, cfg.keys, cfg.langs);
+    handleSubtitles(req, res, cfg.keys, cfg.langs, cfg.hi, cfg.max);
   }
 );
 
