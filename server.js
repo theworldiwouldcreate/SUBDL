@@ -5,6 +5,8 @@ const crypto = require('crypto');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+app.use(express.json());
+
 const ENV_KEYS = (process.env.SUBDL_API_KEY || '')
   .split(',')
   .map(k => k.trim())
@@ -36,7 +38,7 @@ function decodeConfig(encoded) {
 function buildManifest(customName = '', idSuffix = '') {
   return {
     id: idSuffix ? `org.private.subdl.${idSuffix}` : 'org.private.subdl',
-    version: '1.2.0',
+    version: '1.2.1',
     name: customName || (idSuffix ? `SubDL (${idSuffix})` : 'SubDL Private'),
     description: 'Self-hosted SubDL subtitle addon with multi-key fallback',
     resources: ['subtitles'],
@@ -48,6 +50,37 @@ function buildManifest(customName = '', idSuffix = '') {
     }
   };
 }
+
+// Live key validation endpoint
+app.post('/validate-keys', async (req, res) => {
+  const keys = Array.isArray(req.body.keys) ? req.body.keys : [];
+  if (!keys.length) return res.status(400).json({ results: [] });
+
+  const results = await Promise.all(
+    keys.map(async (key, idx) => {
+      const masked = key.length > 8 ? `${key.slice(0, 4)}...${key.slice(-4)}` : key;
+      try {
+        const testUrl = `https://api.subdl.com/api/v1/subtitles?api_key=${encodeURIComponent(key)}&imdb_id=tt0133093&type=movie&languages=EN&subs_per_page=1`;
+        const apiRes = await fetch(testUrl);
+        const data = await apiRes.json().catch(() => ({}));
+
+        if (apiRes.ok && data.status) {
+          return { index: idx + 1, masked, valid: true, reason: 'Valid' };
+        }
+        return {
+          index: idx + 1,
+          masked,
+          valid: false,
+          reason: data.error || `Error (${apiRes.status})`
+        };
+      } catch {
+        return { index: idx + 1, masked, valid: false, reason: 'Network error' };
+      }
+    })
+  );
+
+  res.json({ results });
+});
 
 // Configuration Web Page
 app.get(['/', '/configure', '/:config/configure'], (req, res) => {
@@ -82,10 +115,22 @@ app.get(['/', '/configure', '/:config/configure'], (req, res) => {
       width: 100%; padding: 12px; margin-top: 16px; border: none;
       border-radius: 8px; font-size: 14px; font-weight: 700; cursor: pointer;
     }
+    .btn:disabled { opacity: 0.6; cursor: not-allowed; }
     .btn-primary { background: #facc15; color: #111; }
     .btn-secondary { background: #262b38; color: #fff; margin-top: 10px; }
+    .status-list { margin-top: 14px; display: none; }
+    .status-row {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 8px 10px; margin-bottom: 6px; border-radius: 8px;
+      background: #0f1117; border: 1px solid #2a2f3d; font-size: 13px;
+    }
+    .badge {
+      padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: 700;
+    }
+    .badge-ok { background: #14532d; color: #4ade80; }
+    .badge-err { background: #7f1d1d; color: #fca5a5; }
     .output {
-      display: none; margin-top: 18px; padding-top: 16px;
+      display: none; margin-top: 16px; padding-top: 16px;
       border-top: 1px solid #2a2f3d;
     }
     .url-box {
@@ -112,7 +157,9 @@ app.get(['/', '/configure', '/:config/configure'], (req, res) => {
     <label for="name">Addon Name (Optional)</label>
     <input id="name" type="text" placeholder="e.g. SubDL Key 1" />
 
-    <button class="btn btn-primary" onclick="generate()">Generate Addon</button>
+    <button id="genBtn" class="btn btn-primary" onclick="generate()">Check Keys & Generate</button>
+
+    <div id="statusList" class="status-list"></div>
 
     <div id="output" class="output">
       <div id="manifestUrl" class="url-box"></div>
@@ -130,22 +177,62 @@ app.get(['/', '/configure', '/:config/configure'], (req, res) => {
         .replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
     }
 
-    function generate() {
-      const k = document.getElementById('keys').value.trim();
+    async function generate() {
+      const rawKeys = document.getElementById('keys').value.trim();
       const l = document.getElementById('langs').value.trim() || 'EN';
       const n = document.getElementById('name').value.trim();
+      const keyArr = rawKeys.split(',').map(k => k.trim()).filter(Boolean);
 
-      if (!k) {
+      if (!keyArr.length) {
         alert('Please enter at least one SubDL API key.');
         return;
       }
 
-      const payload = toBase64Url(JSON.stringify({ k, l, n }));
-      currentHttpsUrl = window.location.origin + '/' + payload + '/manifest.json';
+      const btn = document.getElementById('genBtn');
+      const statusList = document.getElementById('statusList');
+      const output = document.getElementById('output');
 
-      document.getElementById('manifestUrl').textContent = currentHttpsUrl;
-      document.getElementById('output').style.display = 'block';
+      btn.disabled = true;
+      btn.textContent = 'Checking keys...';
+      statusList.style.display = 'none';
+      statusList.innerHTML = '';
+      output.style.display = 'none';
       document.getElementById('copiedMsg').style.display = 'none';
+
+      try {
+        const res = await fetch('/validate-keys', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ keys: keyArr })
+        });
+        const data = await res.json();
+
+        let allValid = true;
+        data.results.forEach(item => {
+          if (!item.valid) allValid = false;
+          const row = document.createElement('div');
+          row.className = 'status-row';
+          row.innerHTML =
+            '<span>Key ' + item.index + ' (' + item.masked + ')</span>' +
+            '<span class="badge ' + (item.valid ? 'badge-ok' : 'badge-err') + '">' +
+            (item.valid ? 'Valid' : item.reason) + '</span>';
+          statusList.appendChild(row);
+        });
+
+        statusList.style.display = 'block';
+
+        if (allValid) {
+          const payload = toBase64Url(JSON.stringify({ k: keyArr.join(','), l, n }));
+          currentHttpsUrl = window.location.origin + '/' + payload + '/manifest.json';
+          document.getElementById('manifestUrl').textContent = currentHttpsUrl;
+          output.style.display = 'block';
+        }
+      } catch {
+        alert('Could not reach server to validate keys. Try again.');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Check Keys & Generate';
+      }
     }
 
     function installStremio() {
