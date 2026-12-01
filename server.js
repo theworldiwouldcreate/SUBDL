@@ -3,7 +3,7 @@ const AdmZip = require('adm-zip');
 const crypto = require('crypto');
 
 const app = express();
-app.set('trust proxy', 1); // Ensures req.protocol is https on Render
+app.set('trust proxy', 1);
 const PORT = process.env.PORT || 3000;
 
 app.use(express.json());
@@ -42,7 +42,7 @@ function decodeConfig(encoded) {
 function buildManifest(customName = '', idSuffix = '') {
   return {
     id: idSuffix ? `org.private.subdl.${idSuffix}` : 'org.private.subdl',
-    version: '1.3.2',
+    version: '1.3.3',
     name: customName || (idSuffix ? `SubDL (${idSuffix})` : 'SubDL Private'),
     description: 'Self-hosted SubDL subtitle addon with multi-key fallback & SDH filter',
     logo: ADDON_LOGO,
@@ -56,7 +56,6 @@ function buildManifest(customName = '', idSuffix = '') {
   };
 }
 
-// Score how closely a subtitle's release_name matches the playing video's filename
 function scoreMatch(releaseName, filename) {
   if (!filename || !releaseName) return 0;
   const tokenize = str =>
@@ -80,6 +79,36 @@ function scoreMatch(releaseName, filename) {
     }
   }
   return score;
+}
+
+// Pick the right .srt inside a zip (handles TV season packs)
+function findBestSrtEntry(entries, season, episode) {
+  const srtEntries = entries.filter(
+    e => !e.isDirectory && e.entryName.toLowerCase().endsWith('.srt')
+  );
+  if (!srtEntries.length) return null;
+  if (srtEntries.length === 1 || !episode) return srtEntries[0];
+
+  const s = parseInt(season, 10);
+  const e = parseInt(episode, 10);
+  const sPad = String(s).padStart(2, '0');
+  const ePad = String(e).padStart(2, '0');
+
+  const patterns = [
+    new RegExp(`s0?${s}[\\s._-]*e0?${e}(?!\\d)`, 'i'),       // S01E03, S1E3
+    new RegExp(`(?<!\\d)0?${s}x0?${e}(?!\\d)`, 'i'),         // 1x03, 01x03
+    new RegExp(`season\\s*0?${s}.*episode\\s*0?${e}(?!\\d)`, 'i'),
+    new RegExp(`(?:^|[\\s._-])e0?${e}(?!\\d)`, 'i'),         // E03
+    new RegExp(`(?:^|[\\s._-])${s}${ePad}(?!\\d)`, 'i'),     // 103
+    new RegExp(`(?:^|[\\s._-])${ePad}(?!\\d)`, 'i')          // 03
+  ];
+
+  for (const regex of patterns) {
+    const match = srtEntries.find(entry => regex.test(entry.entryName));
+    if (match) return match;
+  }
+
+  return srtEntries[0];
 }
 
 // Live key validation endpoint
@@ -333,6 +362,8 @@ async function handleSubtitles(req, res, keys, languages, hiMode = 'include', ma
   const { type, id, extra } = req.params;
   const parts = id.split(':');
   const imdbId = parts[0];
+  const season = type === 'series' && parts.length >= 3 ? parts[1] : '';
+  const episode = type === 'series' && parts.length >= 3 ? parts[2] : '';
 
   let filename = '';
   if (extra) {
@@ -354,9 +385,9 @@ async function handleSubtitles(req, res, keys, languages, hiMode = 'include', ma
         subs_per_page: '30'
       });
 
-      if (type === 'series' && parts.length >= 3) {
-        params.set('season_number', parts[1]);
-        params.set('episode_number', parts[2]);
+      if (season && episode) {
+        params.set('season_number', season);
+        params.set('episode_number', episode);
       }
 
       const apiRes = await fetch(`https://api.subdl.com/api/v1/subtitles?${params.toString()}`);
@@ -365,7 +396,10 @@ async function handleSubtitles(req, res, keys, languages, hiMode = 'include', ma
       const data = await apiRes.json();
       if (!data.status || !Array.isArray(data.subtitles)) continue;
 
-      let subs = data.subtitles;
+      // Filter out .rar archives (adm-zip only supports .zip)
+      let subs = data.subtitles.filter(
+        s => s.url && !s.url.toLowerCase().includes('.rar')
+      );
 
       if (hiMode === 'exclude') {
         subs = subs.filter(s => !s.hi);
@@ -395,9 +429,15 @@ async function handleSubtitles(req, res, keys, languages, hiMode = 'include', ma
         seenIds.set(safeId, count + 1);
         if (count > 0) safeId = `${safeId}_${count + 1}`;
 
+        const dlParams = new URLSearchParams({ path: sub.url });
+        if (season && episode) {
+          dlParams.set('s', season);
+          dlParams.set('e', episode);
+        }
+
         return {
           id: safeId,
-          url: `${baseUrl}/download.srt?path=${encodeURIComponent(sub.url)}`,
+          url: `${baseUrl}/download.srt?${dlParams.toString()}`,
           lang: sub.lang || 'eng'
         };
       });
@@ -426,9 +466,10 @@ app.get(
   }
 );
 
-// Proxy endpoint to unzip .srt (supports both /download and /download.srt)
+// Proxy endpoint to unzip .srt (supports season packs)
 app.get(['/download', '/download.srt'], async (req, res) => {
   const subPath = req.query.path;
+  const { s, e } = req.query;
   if (!subPath) return res.status(400).send('Missing path');
 
   try {
@@ -436,15 +477,18 @@ app.get(['/download', '/download.srt'], async (req, res) => {
     const response = await fetch(`https://dl.subdl.com${cleanPath}`, {
       headers: { 'User-Agent': 'Mozilla/5.0' }
     });
-    if (!response.ok) return res.status(502).send('Failed to fetch subtitle');
+    if (!response.ok) {
+      console.error(`SubDL download failed (${response.status}) for ${cleanPath}`);
+      return res.status(502).send(`Failed to fetch subtitle (${response.status})`);
+    }
 
     const buffer = Buffer.from(await response.arrayBuffer());
     const zip = new AdmZip(buffer);
-    const srtEntry = zip.getEntries().find(e => e.entryName.toLowerCase().endsWith('.srt'));
+    const srtEntry = findBestSrtEntry(zip.getEntries(), s, e);
 
     if (!srtEntry) return res.status(404).send('No .srt file found');
 
-    res.setHeader('Content-Type', 'application/x-subrip; charset=utf-8');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.send(srtEntry.getData());
   } catch (err) {
     console.error('Download/unzip error:', err.message);
